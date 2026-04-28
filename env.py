@@ -1,0 +1,192 @@
+from dataclasses import dataclass
+
+import gymnasium as gym
+import gymnasium_robotics
+import numpy as np
+import numpy.typing as npt
+import torch
+import torch.nn as nn
+from torch.distributions import Normal
+
+gym.register_envs(gymnasium_robotics)
+
+
+Float32Array = npt.NDArray[np.float32]
+Float64Array = npt.NDArray[np.float64]
+BoolArray = npt.NDArray[np.bool_]
+
+ACTION_DIM = 4
+OBS_DIM = 13  # 10 observation + 3 desired_goal
+
+
+@dataclass
+class RolloutBatch:
+    obs:        Float64Array  # (N, 13)
+    actions:    Float32Array  # (N, 4)
+    rewards:    Float32Array  # (N,)
+    next_obs:   Float64Array  # (N, 13)
+    dones:      BoolArray     # (N,)
+    values:     Float32Array  # (N,)
+    log_probs:  Float32Array  # (N,)
+    advantages: Float32Array  # (N,)
+    returns:    Float32Array  # (N,)
+
+
+class RobotFetchPush:
+
+    def __init__(self, env_config: dict, train_config: dict, device: torch.device):
+        self.env = gym.make(
+            env_config.get("env_id", "FetchReachDense-v4"),
+            max_episode_steps=env_config.get("max_episode_steps", 50),
+            render_mode=env_config.get("render_mode", None),
+        )
+        self.train_config = train_config
+        self.device = device
+        self.reset()
+
+    def reset(self) -> Float64Array:
+        obs, _ = self.env.reset()
+        # (10,) + (3,) -> (13,)
+        return np.concatenate([obs["observation"], obs["desired_goal"]])
+
+    def step(self, action: Float32Array) -> tuple[Float64Array, float, bool, bool, dict]:
+        obs_dict, reward, terminated, truncated, info = self.env.step(action)
+        # (10,) + (3,) -> (13,)
+        obs = np.concatenate([obs_dict["observation"], obs_dict["desired_goal"]])
+        return obs, reward, terminated, truncated, info
+
+    def seed(self, seed: int):
+        self.env.reset(seed=seed)
+
+    def render(self):
+        """Render one frame. Set render_mode='human' in env_config to enable."""
+        self.env.render()
+
+    def close(self):
+        self.env.close()
+
+    def collect_rollouts(
+        self,
+        actor_network: nn.Module,
+        critic_network: nn.Module,
+        num_episodes: int,
+        normalizer,
+    ) -> RolloutBatch:
+        """Run the policy for num_episodes and return the batch for PPO training."""
+        full = self._empty_collection()
+
+        for _ in range(num_episodes):
+            episode = self._empty_collection()
+            obs = self.reset()
+            terminated = False
+            truncated = False
+
+            while not (terminated or truncated):
+                action, log_prob = self._compute_action(actor_network, obs, normalizer)
+                value = self._compute_value(critic_network, obs, normalizer)
+                next_obs, reward, terminated, truncated, _ = self.step(action)
+
+                episode["obs"].append(obs)
+                episode["actions"].append(action)
+                episode["rewards"].append(reward)
+                episode["next_obs"].append(next_obs)
+                episode["dones"].append(terminated or truncated)
+                episode["log_probs"].append(log_prob)
+                episode["values"].append(value)
+
+                obs = next_obs
+
+            bootstrap = (
+                self._compute_value(critic_network, next_obs, normalizer)
+                if truncated and not terminated else 0.0
+            )
+            episode = self._compute_returns_and_advantage(episode, bootstrap)
+
+            for key in full:
+                full[key].extend(episode[key])
+
+        return RolloutBatch(
+            obs=np.array(full["obs"],        dtype=np.float64),
+            actions=np.array(full["actions"],    dtype=np.float32),
+            rewards=np.array(full["rewards"],    dtype=np.float32),
+            next_obs=np.array(full["next_obs"],   dtype=np.float64),
+            dones=np.array(full["dones"],      dtype=np.bool_),
+            values=np.array(full["values"],     dtype=np.float32),
+            log_probs=np.array(full["log_probs"],  dtype=np.float32),
+            advantages=np.array(full["advantages"], dtype=np.float32),
+            returns=np.array(full["returns"],    dtype=np.float32),
+        )
+
+
+    def _compute_deterministic_action(
+        self, actor_network: nn.Module, obs: Float64Array, normalizer
+    ) -> Float32Array:
+        """Use tanh(mu) as the deterministic action — no sampling."""
+        with torch.no_grad():
+            obs_tensor = self._prepare_obs(obs, normalizer)
+            mu, _ = actor_network(obs_tensor)           # (1, 4)
+        return torch.tanh(mu).squeeze(0).cpu().numpy()  # (4,)
+
+    def _compute_returns_and_advantage(self, episode: dict, bootstrap_value: float) -> dict:
+        """Compute GAE advantages and discounted returns for one episode."""
+        gamma = self.train_config["gamma"]
+        lam = self.train_config["gae_lambda"]
+
+        rewards = episode["rewards"]
+        values = episode["values"]
+        T = len(rewards)
+
+        advantages = np.zeros(T, dtype=np.float32)
+        gae = 0.0
+
+        for t in reversed(range(T)):
+            next_value = values[t + 1] if t + 1 < T else bootstrap_value
+            delta = rewards[t] + gamma * next_value - values[t]
+            gae = delta + gamma * lam * gae
+            advantages[t] = gae
+
+        # (T,)
+        returns = advantages + np.array(values, dtype=np.float32)
+
+        episode["advantages"] = advantages.tolist()
+        episode["returns"] = returns.tolist()
+        return episode
+
+    def _compute_action(
+        self, actor_network: nn.Module, obs: Float64Array, normalizer
+    ) -> tuple[Float32Array, float]:
+        """
+        Sample from a tanh-squashed Gaussian policy.
+
+        Samples pre-squash u ~ N(mu, std), squashes to a = tanh(u) ∈ (-1, 1),
+        and computes the corrected log-prob via the change-of-variables formula:
+            log π(a|s) = log N(u | mu, std) - sum log(1 - a²)
+
+        Storing the post-tanh action and this log-prob keeps rollout and update
+        densities consistent (get_log_prob inverts via atanh and applies the same correction).
+        """
+        with torch.no_grad():
+            obs_tensor = self._prepare_obs(obs, normalizer)  # (1, 13)
+            mu, log_std = actor_network(obs_tensor)           # (1, 4), (4,)
+            dist = Normal(mu, log_std.exp())
+            u = dist.sample()                                 # (1, 4) pre-squash
+            a = torch.tanh(u)                                 # (1, 4) ∈ (-1, 1)
+            log_prob = dist.log_prob(u).sum(dim=-1) - torch.log(1 - a**2 + 1e-6).sum(dim=-1)
+
+        return a.squeeze(0).cpu().numpy(), log_prob.item()
+
+    def _compute_value(self, critic_network: nn.Module, obs: Float64Array, normalizer) -> float:
+        with torch.no_grad():
+            obs_tensor = self._prepare_obs(obs, normalizer)  # (1, 13)
+            value = critic_network(obs_tensor)                # (1, 1) or (1,)
+        return value.item()
+
+    def _prepare_obs(self, obs: Float64Array, normalizer) -> torch.Tensor:
+        # (13,) -> (1, 13) normalized and on device
+        return normalizer.normalize(obs).unsqueeze(0).to(self.device)
+
+    def _empty_collection(self) -> dict:
+        return {
+            "obs": [], "actions": [], "rewards": [], "next_obs": [],
+            "dones": [], "log_probs": [], "values": [], "advantages": [], "returns": [],
+        }

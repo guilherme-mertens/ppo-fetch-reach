@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 
@@ -6,7 +7,7 @@ import torch
 
 from actor import Actor
 from critic import Critic
-from env import OBS_DIM, ACTION_DIM, RobotFetchPush
+from env import ACTION_DIM, RobotFetchPush, VecRobotFetchPush
 from ppo import PPO
 from visualization import create_tb_writer, log_train_metrics, log_eval_metrics
 
@@ -26,10 +27,14 @@ class Trainer:
         self.device = _get_device()
         print(f"Using device: {self.device}")
 
-        self.actor  = Actor(OBS_DIM, ACTION_DIM, hidden_dim, n_hidden_layers)
-        self.critic = Critic(OBS_DIM, hidden_dim, n_hidden_layers)
-        self.env    = RobotFetchPush(env_config, train_config, self.device)
-        self.ppo    = PPO(self.actor, self.critic, self.env, train_config, self.device)
+        num_envs         = train_config.get("num_envs", 1)
+        self.train_env   = VecRobotFetchPush(env_config, train_config, self.device, num_envs)
+        self.eval_env    = RobotFetchPush(env_config, train_config, self.device)
+
+        obs_dim = self.train_env.obs_dim
+        self.actor  = Actor(obs_dim, ACTION_DIM, hidden_dim, n_hidden_layers)
+        self.critic = Critic(obs_dim, hidden_dim, n_hidden_layers)
+        self.ppo         = PPO(self.actor, self.critic, self.eval_env, train_config, self.device)
 
         self.cfg     = train_config
         self.env_cfg = env_config
@@ -52,10 +57,13 @@ class Trainer:
         total_updates       = self.cfg["total_updates"]
         eval_interval       = self.cfg["eval_interval"]
         checkpoint_interval = self.cfg["checkpoint_interval"]
-        num_episodes        = self.cfg["num_episodes_per_update"]
+        num_episodes  = self.cfg["num_episodes_per_update"]
+        num_envs      = self.cfg.get("num_envs", 1)
+        max_ep_steps  = self.env_cfg.get("max_episode_steps", 50)
+        rollout_steps = math.ceil(num_episodes * max_ep_steps / num_envs)
 
         for update in range(start_update, total_updates + 1):
-            batch = self.env.collect_rollouts(self.actor, self.critic, num_episodes, self.ppo.normalizer)
+            batch = self.train_env.collect_rollouts(self.actor, self.critic, rollout_steps, self.ppo.normalizer)
             train_metrics = self.ppo.update(batch)
             self.ppo.normalizer.update(batch.obs)   # update stats after update, for next rollout
 
@@ -68,7 +76,8 @@ class Trainer:
             if update % checkpoint_interval == 0:
                 self._save_checkpoint(update, name="latest")
 
-        self.env.close()
+        self.train_env.close()
+        self.eval_env.close()
         self.writer.close()
         print(f"Training complete. Checkpoints at: {self.checkpoint_dir}")
 
@@ -132,39 +141,39 @@ class Trainer:
 
 if __name__ == "__main__":
     train_config = {
-        "experiment_name":        "fetch-reach-ppo",
+        "experiment_name":        "fetch-push-ppo-5",
         "hidden_dim":             128,
-        "n_hidden_layers":        1,
-        "obs_dim":                13,
+        "n_hidden_layers":        3,
         # PPO
         "gamma":                  0.99,
         "gae_lambda":             0.95,
         "clip_epsilon":           0.2,
         "value_coef":             0.5,
-        "ent_coef":               0.00,
+        "ent_coef":               0.1,
         "max_grad_norm":          0.5,
         # Optimizers
-        "lr_actor":               1e-4,
-        "lr_critic":              1e-4,
+        "lr_actor":               1e-5,
+        "lr_critic":              1e-5,
         # Update schedule
-        "num_epochs":             4,
-        "minibatch_size":         256,
-        "num_episodes_per_update": 64,
-        "total_updates":          2000,
+        "num_envs":               64,    # parallel envs for data collection
+        "num_episodes_per_update": 64,  # logical episodes per update; rollout_steps derived automatically
+        "num_epochs":             5,
+        "minibatch_size":         128,
+        "total_updates":          1000,
         # Evaluation & checkpointing
         "eval_interval":          20,
         "eval_episodes":          10,
-        "checkpoint_interval":    100,
+        "checkpoint_interval":    20,
         "checkpoint_dir":         "checkpoints",
     }
 
     env_config = {
-        "env_id":             "FetchReachDense-v4",
-        "max_episode_steps":  50,
+        "env_id":             "FetchPushDense-v4",
+        "max_episode_steps":  150,
         "render_mode":        None,
     }
 
-    resume_from = None  # e.g. "checkpoints/fetch-push-ppo/<run_id>/step_000500"
+    resume_from = None # e.g. "checkpoints/fetch-push-ppo/<run_id>/step_000500"
 
     trainer = Trainer(train_config, env_config)
     trainer.train(resume_from=resume_from)

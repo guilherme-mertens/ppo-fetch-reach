@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from actor import Actor
-from env import OBS_DIM, ACTION_DIM, RobotFetchPush
+from env import ACTION_DIM, RobotFetchPush
 from ppo import RunningNormalizer
 
 
@@ -18,21 +18,23 @@ def _get_device() -> torch.device:
 
 class Evaluator:
 
-    def __init__(self, checkpoint_path: str, num_episodes: int = 10):
+    def __init__(self, checkpoint_path: str, num_episodes: int = 10, gif_path: str | None = None):
         self.device = _get_device()
         print(f"Using device: {self.device}")
 
         p = Path(checkpoint_path)
         train_config, env_config = self._load_configs(p)
 
-        env_config["render_mode"] = "human"
+        self.gif_path = Path(gif_path) if gif_path else None
+        env_config["render_mode"] = "rgb_array" if self.gif_path else "human"
 
         hidden_dim      = train_config["hidden_dim"]
         n_hidden_layers = train_config["n_hidden_layers"]
 
-        self.actor      = Actor(OBS_DIM, ACTION_DIM, hidden_dim, n_hidden_layers).to(self.device)
-        self.normalizer = RunningNormalizer(train_config.get("obs_dim", OBS_DIM))
         self.env        = RobotFetchPush(env_config, train_config, self.device)
+        obs_dim         = self.env.obs_dim
+        self.actor      = Actor(obs_dim, ACTION_DIM, hidden_dim, n_hidden_layers).to(self.device)
+        self.normalizer = RunningNormalizer(obs_dim)
         self.num_episodes = num_episodes
 
         self._load_weights(p)
@@ -42,12 +44,15 @@ class Evaluator:
         episode_returns = []
         episode_lengths = []
         successes = []
+        frames = [] if self.gif_path else None
 
         print(f"\nRunning {self.num_episodes} episodes...\n")
 
         with torch.no_grad():
             for ep in range(1, self.num_episodes + 1):
                 obs = self.env.reset()
+                if frames is not None:
+                    frames.append(self.env.render())
                 total_reward = 0.0
                 steps = 0
                 terminated = truncated = False
@@ -55,6 +60,8 @@ class Evaluator:
                 while not (terminated or truncated):
                     action = self.env._compute_deterministic_action(self.actor, obs, self.normalizer)
                     obs, reward, terminated, truncated, info = self.env.step(action)
+                    if frames is not None:
+                        frames.append(self.env.render())
                     total_reward += reward
                     steps += 1
 
@@ -70,6 +77,11 @@ class Evaluator:
                 )
 
         self.env.close()
+
+        if frames:
+            import imageio
+            imageio.mimsave(self.gif_path, frames, fps=30, loop=0)
+            print(f"\nGIF saved to: {self.gif_path}")
 
         print(
             f"\nResults over {self.num_episodes} episodes:\n"
@@ -92,11 +104,7 @@ class Evaluator:
         if train_cfg_path.exists():
             train_config = json.loads(train_cfg_path.read_text())
         else:
-            print("[warn] train_config.json not found — using defaults (hidden_dim=128, n_hidden_layers=1)")
-            train_config = {
-                "hidden_dim": 128, "n_hidden_layers": 1, "obs_dim": OBS_DIM,
-                "gamma": 0.99, "gae_lambda": 0.95,
-            }
+            raise
 
         if env_cfg_path.exists():
             env_config = json.loads(env_cfg_path.read_text())
@@ -115,7 +123,9 @@ if __name__ == "__main__":
         help="Path to checkpoint directory, e.g. checkpoints/fetch-reach-ppo/<run_id>/best",
     )
     parser.add_argument("--episodes", type=int, default=10, help="Number of evaluation episodes (default: 10)")
+    parser.add_argument("--gif", type=str, default=None, metavar="PATH",
+                        help="Save a GIF of all episodes to this path (disables live window)")
     args = parser.parse_args()
 
-    evaluator = Evaluator(args.checkpoint, num_episodes=args.episodes)
+    evaluator = Evaluator(args.checkpoint, num_episodes=args.episodes, gif_path=args.gif)
     evaluator.run()

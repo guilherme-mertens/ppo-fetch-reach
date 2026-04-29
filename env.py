@@ -16,15 +16,14 @@ Float64Array = npt.NDArray[np.float64]
 BoolArray = npt.NDArray[np.bool_]
 
 ACTION_DIM = 4
-OBS_DIM = 13  # 10 observation + 3 desired_goal
 
 
 @dataclass
 class RolloutBatch:
-    obs:        Float64Array  # (N, 13)
+    obs:        Float64Array  # (N, obs_dim)
     actions:    Float32Array  # (N, 4)
     rewards:    Float32Array  # (N,)
-    next_obs:   Float64Array  # (N, 13)
+    next_obs:   Float64Array  # (N, obs_dim)
     dones:      BoolArray     # (N,)
     values:     Float32Array  # (N,)
     log_probs:  Float32Array  # (N,)
@@ -42,7 +41,7 @@ class RobotFetchPush:
         )
         self.train_config = train_config
         self.device = device
-        self.reset()
+        self.obs_dim = len(self.reset())
 
     def reset(self) -> Float64Array:
         obs, _ = self.env.reset()
@@ -59,8 +58,8 @@ class RobotFetchPush:
         self.env.reset(seed=seed)
 
     def render(self):
-        """Render one frame. Set render_mode='human' in env_config to enable."""
-        self.env.render()
+        """Render one frame. Returns an RGB array if render_mode='rgb_array', else None."""
+        return self.env.render()
 
     def close(self):
         self.env.close()
@@ -190,3 +189,150 @@ class RobotFetchPush:
             "obs": [], "actions": [], "rewards": [], "next_obs": [],
             "dones": [], "log_probs": [], "values": [], "advantages": [], "returns": [],
         }
+
+
+class VecRobotFetchPush:
+    """Vectorized environment for parallel rollout collection.
+
+    Wraps N copies of the env; actor and critic are called once per step with a
+    batch of N observations, which is the main speedup over the sequential version.
+    Use RobotFetchPush for deterministic evaluation and the Evaluator script.
+    """
+
+    def __init__(self, env_config: dict, train_config: dict, device: torch.device, num_envs: int):
+        self.num_envs = num_envs
+        self.device = device
+        self.train_config = train_config
+
+        env_id    = env_config.get("env_id", "FetchReachDense-v4")
+        max_steps = env_config.get("max_episode_steps", 50)
+
+        def _make_env():
+            return gym.make(env_id, max_episode_steps=max_steps)
+
+        self.vec_env = gym.vector.SyncVectorEnv([_make_env for _ in range(num_envs)])
+        obs_dict, _ = self.vec_env.reset()
+        self._current_obs: Float64Array = self._process_obs(obs_dict)  # (N, obs_dim)
+        self.obs_dim = self._current_obs.shape[-1]
+
+    def collect_rollouts(
+        self,
+        actor_network: nn.Module,
+        critic_network: nn.Module,
+        rollout_steps: int,
+        normalizer,
+    ) -> RolloutBatch:
+        """Collect rollout_steps steps across all N envs (total = rollout_steps * N transitions)."""
+        T, N = rollout_steps, self.num_envs
+
+        obs_buf       = np.empty((T, N, self.obs_dim), dtype=np.float64)
+        actions_buf   = np.empty((T, N, ACTION_DIM),  dtype=np.float32)
+        rewards_buf   = np.empty((T, N),              dtype=np.float32)
+        next_obs_buf  = np.empty((T, N, self.obs_dim), dtype=np.float64)
+        dones_buf     = np.empty((T, N),             dtype=np.bool_)
+        values_buf    = np.empty((T, N),             dtype=np.float32)
+        log_probs_buf = np.empty((T, N),             dtype=np.float32)
+        bootstrap_buf = np.zeros((T, N),             dtype=np.float32)
+
+        for t in range(T):
+            obs = self._current_obs  # (N, OBS_DIM)
+
+            actions, log_probs = self._compute_batch_actions(actor_network, obs, normalizer)
+            values             = self._compute_batch_values(critic_network, obs, normalizer)
+
+            obs_dict, rewards, terminated, truncated, infos = self.vec_env.step(actions)
+            next_obs = self._process_obs(obs_dict)
+            done     = terminated | truncated
+
+            # Bootstrap values for episodes that ended due to time limit (not true termination)
+            if truncated.any() and "final_observation" in infos:
+                final_obs_arr = np.concatenate([
+                    infos["final_observation"]["observation"],
+                    infos["final_observation"]["desired_goal"],
+                ], axis=-1)  # (N, OBS_DIM) — only valid where truncated[i]=True
+                final_vals = self._compute_batch_values(critic_network, final_obs_arr, normalizer)
+                bootstrap_buf[t] = np.where(truncated, final_vals, 0.0)
+
+            obs_buf[t]       = obs
+            actions_buf[t]   = actions
+            rewards_buf[t]   = rewards.astype(np.float32)
+            next_obs_buf[t]  = next_obs
+            dones_buf[t]     = done
+            values_buf[t]    = values
+            log_probs_buf[t] = log_probs
+
+            self._current_obs = next_obs
+
+        # Value estimate for obs after the last step (for still-running episodes)
+        final_values = self._compute_batch_values(critic_network, self._current_obs, normalizer)
+
+        advantages_buf = self._compute_gae(rewards_buf, dones_buf, values_buf, final_values, bootstrap_buf)
+        returns_buf    = advantages_buf + values_buf
+
+        flat = T * N
+        return RolloutBatch(
+            obs=obs_buf.reshape(flat, self.obs_dim),
+            actions=actions_buf.reshape(flat, ACTION_DIM),
+            rewards=rewards_buf.reshape(flat),
+            next_obs=next_obs_buf.reshape(flat, self.obs_dim),
+            dones=dones_buf.reshape(flat),
+            values=values_buf.reshape(flat),
+            log_probs=log_probs_buf.reshape(flat),
+            advantages=advantages_buf.reshape(flat),
+            returns=returns_buf.reshape(flat),
+        )
+
+    def close(self):
+        self.vec_env.close()
+
+    def _process_obs(self, obs_dict: dict) -> Float64Array:
+        return np.concatenate([obs_dict["observation"], obs_dict["desired_goal"]], axis=-1)
+
+    def _compute_batch_actions(
+        self, actor: nn.Module, obs_batch: Float64Array, normalizer
+    ) -> tuple[Float32Array, Float32Array]:
+        with torch.no_grad():
+            obs_t = normalizer.normalize(obs_batch).to(self.device)  # (N, OBS_DIM)
+            mu, log_std = actor(obs_t)
+            dist = Normal(mu, log_std.exp())
+            u = dist.sample()
+            a = torch.tanh(u)
+            log_prob = dist.log_prob(u).sum(dim=-1) - torch.log(1 - a**2 + 1e-6).sum(dim=-1)
+        return a.cpu().numpy().astype(np.float32), log_prob.cpu().numpy().astype(np.float32)
+
+    def _compute_batch_values(
+        self, critic: nn.Module, obs_batch: Float64Array, normalizer
+    ) -> Float32Array:
+        with torch.no_grad():
+            obs_t = normalizer.normalize(obs_batch).to(self.device)  # (N, OBS_DIM)
+            values = critic(obs_t).squeeze(-1)                        # (N,)
+        return values.cpu().numpy().astype(np.float32)
+
+    def _compute_gae(
+        self,
+        rewards: np.ndarray,          # (T, N)
+        dones: np.ndarray,            # (T, N) bool — terminated | truncated
+        values: np.ndarray,           # (T, N)
+        final_values: np.ndarray,     # (N,)   — V of obs after the rollout window
+        bootstrap_values: np.ndarray, # (T, N) — V(final_obs) when truncated, else 0
+    ) -> np.ndarray:                  # (T, N) advantages
+        T, N  = rewards.shape
+        gamma = self.train_config["gamma"]
+        lam   = self.train_config["gae_lambda"]
+
+        advantages = np.zeros((T, N), dtype=np.float32)
+        gae        = np.zeros(N,      dtype=np.float32)
+
+        for t in reversed(range(T)):
+            # For done steps use the stored bootstrap (0 if terminated, V(s_T) if truncated).
+            # For running steps, use the next stored value (or final_values at the window edge).
+            if t == T - 1:
+                next_val = np.where(dones[t], bootstrap_values[t], final_values)
+            else:
+                next_val = np.where(dones[t], bootstrap_values[t], values[t + 1])
+
+            delta       = rewards[t] + gamma * next_val - values[t]
+            gae         = delta + gamma * lam * (~dones[t]) * gae  # reset at episode boundaries
+            advantages[t] = gae
+
+        return advantages

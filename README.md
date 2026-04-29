@@ -16,7 +16,7 @@ PPO converged well on FetchReach, which is a relatively easy task with dense rew
 
 ### FetchPush (did not converge)
 
-![alt text](tensor_board_push.png)
+![alt text](imgs/tensor_board_reach.png)
 ## How PPO Works
 
 TO-DO
